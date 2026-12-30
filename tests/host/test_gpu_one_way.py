@@ -17,6 +17,7 @@ class GpuOneWayProtocolTest(unittest.TestCase):
         self.assertRegex(text, r"\bkAttachShmRpc\s*=\s*22\s*,")
         self.assertRegex(text, r"\bkOpenOneWay\s*=\s*1u\s*;")
         self.assertRegex(text, r"\bkOpenShmRpc\s*=\s*2u\s*;")
+        self.assertRegex(text, r"\bkOpenShmCompletions\s*=\s*8u\s*;")
 
     def test_gpu_host_advertises_kopen_one_way(self):
         text = GPU_HOST.read_text(encoding="utf-8")
@@ -24,7 +25,18 @@ class GpuOneWayProtocolTest(unittest.TestCase):
         self.assertIsNotNone(open_case)
         self.assertIn("gpulink::kOpenOneWay", open_case.group(1))
         self.assertIn("gpulink::kOpenShmRpc", open_case.group(1))
+        self.assertIn("gpulink::kOpenShmCompletions", open_case.group(1))
         self.assertIn("rp.scalars_out = 1;", open_case.group(1))
+
+    def test_gpu_host_publishes_and_wakes_shm_completions(self):
+        text = GPU_HOST.read_text(encoding="utf-8")
+        self.assertIn("shm_rpc_publish_completion(", text)
+        self.assertIn("shm_rpc_wake_completion(", text)
+        self.assertIn("shm_rpc_refs", text)
+        shm_hdr = (ROOT / "kernel/gpu_shm_rpc.h").read_text(encoding="utf-8")
+        self.assertIn("shm_rpc_publish_completion(", shm_hdr)
+        self.assertIn("shm_rpc_wake_completion(", shm_hdr)
+        self.assertIn("shm_rpc_wait_completions(", shm_hdr)
 
     def test_gpu_host_serves_shm_rpc_and_wakes_on_peer_gone(self):
         text = GPU_HOST.read_text(encoding="utf-8")

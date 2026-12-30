@@ -20,6 +20,8 @@
 #include <unistd.h>
 
 #include <atomic>
+#include <climits>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -71,6 +73,11 @@ struct alignas(4096) ShmRpc {
   alignas(64) std::atomic<uint32_t> reply_seq;
   std::atomic<uint32_t> client_sleeping;
 
+  // Completion wake state (host service_loop -> guest WaitCompletions thread, cache line 4)
+  alignas(64) std::atomic<uint64_t> comp_wakes;
+  std::atomic<uint32_t> comp_futex_seq;
+  std::atomic<uint32_t> comp_waiters;
+
   // Packed 8-byte aligned request ring.
   alignas(4096) uint8_t req_ring[kShmRpcRingBytes];
 
@@ -78,6 +85,7 @@ struct alignas(4096) ShmRpc {
   alignas(64) Reply reply;
   uint8_t reply_struct[kStructMax];
 };
+static_assert(offsetof(ShmRpc, req_ring) == 4096);
 
 // v2 extension negotiated via kOpenShmRpcWatch / kAttachShmRpcWatch: embeds ShmRpc as its
 // exact prefix and appends per-4KiB-page Shared pool write-protection watch bitmaps:
@@ -108,6 +116,9 @@ inline void shm_rpc_init(ShmRpc* rpc, uint32_t version = kShmRpcVersion) {
   rpc->host_sleeping.store(0, std::memory_order_relaxed);
   rpc->reply_seq.store(0, std::memory_order_relaxed);
   rpc->client_sleeping.store(0, std::memory_order_relaxed);
+  rpc->comp_wakes.store(0, std::memory_order_relaxed);
+  rpc->comp_futex_seq.store(0, std::memory_order_relaxed);
+  rpc->comp_waiters.store(0, std::memory_order_relaxed);
 }
 
 inline void shm_rpc_watch_init(ShmRpcWatch* watch) {
@@ -174,9 +185,91 @@ inline void shm_rpc_close(ShmRpc* rpc) {
   if (!rpc) return;
   rpc->closed.store(1, std::memory_order_seq_cst);
   rpc->host_wake_gen.fetch_add(1, std::memory_order_seq_cst);
+  rpc->comp_futex_seq.fetch_add(1, std::memory_order_seq_cst);
   shm_rpc_futex_wake(&rpc->host_wake_gen, INT32_MAX);
   shm_rpc_futex_wake(&rpc->req_cons, INT32_MAX);
   shm_rpc_futex_wake(&rpc->reply_seq, INT32_MAX);
+  shm_rpc_futex_wake(&rpc->comp_futex_seq, INT32_MAX);
+}
+
+// Publishes a new completion wake count and futex generation (pure atomics; safe under Host::lock_).
+// Returns true if a guest WaitCompletions thread may be sleeping on comp_futex_seq.
+inline bool shm_rpc_publish_completion(ShmRpc* rpc, uint64_t wakes) {
+  if (!rpc) return false;
+  rpc->comp_wakes.store(wakes, std::memory_order_seq_cst);
+  rpc->comp_futex_seq.fetch_add(1, std::memory_order_seq_cst);
+  return rpc->comp_waiters.load(std::memory_order_seq_cst) != 0;
+}
+
+// Wakes guest WaitCompletions threads sleeping on comp_futex_seq.
+// Call outside Host::lock_ while the mapping is pinned.
+inline void shm_rpc_wake_completion(ShmRpc* rpc) {
+  if (!rpc) return;
+  shm_rpc_futex_wake(&rpc->comp_futex_seq, INT32_MAX);
+}
+
+inline void shm_rpc_notify_completion(ShmRpc* rpc, uint64_t wakes) {
+  if (shm_rpc_publish_completion(rpc, wakes)) shm_rpc_wake_completion(rpc);
+}
+
+// Waits until rpc->comp_wakes differs from `seen`, or until close/peer_gone/stopping.
+// Always stores the observed comp_wakes into `*out_wakes` when non-null.
+template <typename Stopping>
+bool shm_rpc_wait_completions(ShmRpc* rpc, uint64_t seen, uint64_t* out_wakes,
+                              Stopping stopping, int peer_fd = -1) {
+  if (!rpc) return false;
+  uint64_t cur = rpc->comp_wakes.load(std::memory_order_acquire);
+  if (cur != seen) {
+    if (out_wakes) *out_wakes = cur;
+    return true;
+  }
+  if (rpc->closed.load(std::memory_order_acquire) || stopping()) {
+    if (out_wakes) *out_wakes = cur;
+    return false;
+  }
+
+  // Brief active spin to avoid kernel wakeup on active-frame bursts.
+  uint64_t spin_start = 0;
+  for (uint32_t i = 0;; ++i) {
+    cur = rpc->comp_wakes.load(std::memory_order_acquire);
+    if (cur != seen) {
+      if (out_wakes) *out_wakes = cur;
+      return true;
+    }
+    if (rpc->closed.load(std::memory_order_acquire) || stopping()) {
+      if (out_wakes) *out_wakes = cur;
+      return false;
+    }
+    if ((i & 63u) == 63u) {
+      const uint64_t now = shm_rpc_now_ns();
+      if (!spin_start) spin_start = now;
+      else if (now - spin_start >= kShmRpcHostSpinNs) break;
+    }
+    shm_rpc_pause();
+  }
+
+  for (;;) {
+    rpc->comp_waiters.fetch_add(1, std::memory_order_seq_cst);
+    const uint32_t fseq = rpc->comp_futex_seq.load(std::memory_order_seq_cst);
+    cur = rpc->comp_wakes.load(std::memory_order_seq_cst);
+    const bool closed = rpc->closed.load(std::memory_order_seq_cst) != 0;
+    const bool stop = stopping();
+    const bool gone = (cur == seen && !closed && !stop) ? shm_rpc_peer_gone(peer_fd) : false;
+    if (cur == seen && !closed && !stop && !gone) {
+      shm_rpc_futex_wait(&rpc->comp_futex_seq, fseq, 50);
+    }
+    rpc->comp_waiters.fetch_sub(1, std::memory_order_relaxed);
+
+    cur = rpc->comp_wakes.load(std::memory_order_acquire);
+    if (cur != seen) {
+      if (out_wakes) *out_wakes = cur;
+      return true;
+    }
+    if (closed || stop || gone || rpc->closed.load(std::memory_order_acquire) || stopping()) {
+      if (out_wakes) *out_wakes = cur;
+      return false;
+    }
+  }
 }
 
 inline uint32_t shm_rpc_align8(uint32_t n) { return (n + 7u) & ~7u; }

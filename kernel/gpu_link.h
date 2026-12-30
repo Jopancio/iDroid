@@ -166,6 +166,7 @@ enum Op : uint32_t {
 inline constexpr uint64_t kOpenOneWay = 1u;
 inline constexpr uint64_t kOpenShmRpc = 2u;
 inline constexpr uint64_t kOpenShmRpcWatch = 4u;
+inline constexpr uint64_t kOpenShmCompletions = 8u;
 // Returned in kPresent's out[0] alongside kIOReturnUnsupported (and in kSwap's optional
 // out[1] alongside SwapResult::Panel) when the Android app explicitly reported
 // kDisplayShowingHidden (distinguishing an intentionally hidden display from fallback

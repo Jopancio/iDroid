@@ -329,13 +329,34 @@ std::vector<int> g_idle, g_busy;  // its connections
 // that must stay strictly FIFO-ordered behind them. Optionally upgraded to a shared-memory
 // SPSC RPC ring (`g_ordered_rpc`) when the host advertises kOpenShmRpc. Lock order:
 // g_ordered_lock -> g_lock.
+// Refcounted lifetime for the ordered ShmRpc mapping and companion socket so
+// WaitCompletions threads can sleep on comp_futex_seq without end_client() or
+// give_ordered() unmapping the ring or closing the fd out from under them.
+struct SharedRpcSlot {
+  std::atomic<uint32_t> refs{1};
+  gpulink::ShmRpc* rpc = nullptr;
+  size_t bytes = 0;
+  int fd = -1;
+
+  void retain() { refs.fetch_add(1, std::memory_order_relaxed); }
+  void release() {
+    if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      if (rpc) munmap(rpc, bytes);
+      if (fd >= 0) ::close(fd);
+      delete this;
+    }
+  }
+};
+
 std::mutex g_ordered_lock;
 int g_ordered_fd = -1;
 gpulink::ShmRpc* g_ordered_rpc = nullptr;
+SharedRpcSlot* g_ordered_rpc_slot = nullptr;
 bool g_ordered_busy = false;
 bool g_one_way = false;
 bool g_shm_rpc_supported = false;
 bool g_shm_rpc_watch_supported = false;
+bool g_shm_completions_supported = false;
 std::atomic<bool> g_ordered_dirty{false};
 uint64_t g_context = 0;
 std::vector<uint64_t> g_queues;
@@ -1134,6 +1155,8 @@ int take_connection(uint32_t* generation, uint64_t* owner, bool require_open,
     g_one_way = rp.scalars_out >= 1 && (rp.out[0] & gpulink::kOpenOneWay) != 0;
     g_shm_rpc_supported = rp.scalars_out >= 1 && (rp.out[0] & gpulink::kOpenShmRpc) != 0;
     g_shm_rpc_watch_supported = rp.scalars_out >= 1 && (rp.out[0] & gpulink::kOpenShmRpcWatch) != 0;
+    g_shm_completions_supported =
+        rp.scalars_out >= 1 && (rp.out[0] & gpulink::kOpenShmCompletions) != 0;
   } else if (region >= 0) {
     ::close(region);
   }
@@ -1219,9 +1242,11 @@ ShmUpgrade attach_shm_rpc(int fd, bool try_watch, bool try_v1, gpulink::ShmRpc**
 // Dedicated ordered socket (and optional shared-memory RPC ring) for one-way calls and ordered
 // synchronous calls (g_ordered_lock held). When only_gen is non-null, returns -3 if that client
 // generation/owner has already ended instead of opening or attaching to a reopened client.
-int take_ordered(uint32_t* generation, uint64_t* owner, gpulink::ShmRpc** out_rpc, bool require_open,
+int take_ordered(uint32_t* generation, uint64_t* owner, gpulink::ShmRpc** out_rpc,
+                 SharedRpcSlot** out_slot, bool require_open,
                  const uint32_t* only_gen = nullptr, const uint64_t* only_owner = nullptr) {
   *out_rpc = nullptr;
+  *out_slot = nullptr;
   int fd = -1;
   bool try_shm = false;
   bool try_watch = false;
@@ -1236,6 +1261,8 @@ int take_ordered(uint32_t* generation, uint64_t* owner, gpulink::ShmRpc** out_rp
       g_ordered_busy = true;
       *owner = g_client;
       *out_rpc = g_ordered_rpc;
+      if (g_ordered_rpc_slot) g_ordered_rpc_slot->retain();
+      *out_slot = g_ordered_rpc_slot;
       return g_ordered_fd;
     }
     if (!g_idle.empty()) {
@@ -1287,33 +1314,62 @@ int take_ordered(uint32_t* generation, uint64_t* owner, gpulink::ShmRpc** out_rp
       return -1;
     }
     g_ordered_rpc = rpc;
+    if (rpc) {
+      auto* slot = new SharedRpcSlot{};
+      slot->refs.store(2, std::memory_order_relaxed);  // 1 table ref + 1 caller ref
+      slot->rpc = rpc;
+      slot->bytes = shm_rpc_map_bytes(rpc);
+      slot->fd = fd;
+      g_ordered_rpc_slot = slot;
+      *out_slot = slot;
+    }
     pool_watch_set_rpc_locked(watch);
     *out_rpc = rpc;
   }
   return fd;
 }
 
-void give_ordered(int fd, gpulink::ShmRpc* rpc, uint32_t generation, bool good) {
+void give_ordered(int fd, gpulink::ShmRpc* rpc, SharedRpcSlot* slot, uint32_t generation,
+                  bool good) {
   std::lock_guard<std::mutex> hold(g_lock);
   if (generation != g_generation) {
-    if (rpc) munmap(rpc, shm_rpc_map_bytes(rpc));
-    ::close(fd);
+    if (slot) {
+      slot->release();
+    } else {
+      if (rpc) munmap(rpc, shm_rpc_map_bytes(rpc));
+      ::close(fd);
+    }
     return;
   }
   g_ordered_busy = false;
   if (!good) {
-    if (g_ordered_fd == fd) g_ordered_fd = -1;
-    if (g_ordered_rpc == rpc) {
-      g_ordered_rpc = nullptr;
-      pool_watch_set_rpc_locked(nullptr);
-    }
     g_ordered_dirty.store(false, std::memory_order_relaxed);
-    if (rpc) {
-      const size_t bytes = shm_rpc_map_bytes(rpc);
-      gpulink::shm_rpc_close(rpc);
-      munmap(rpc, bytes);
+    if (slot) {
+      if (g_ordered_rpc_slot == slot) {
+        g_ordered_rpc_slot = nullptr;
+        g_ordered_rpc = nullptr;
+        g_ordered_fd = -1;
+        pool_watch_set_rpc_locked(nullptr);
+        gpulink::shm_rpc_close(slot->rpc);
+        shutdown(slot->fd, SHUT_RDWR);
+        slot->release();  // table's ref
+      }
+      slot->release();  // caller's ref
+    } else {
+      if (g_ordered_fd == fd) g_ordered_fd = -1;
+      if (g_ordered_rpc == rpc) {
+        g_ordered_rpc = nullptr;
+        pool_watch_set_rpc_locked(nullptr);
+      }
+      if (rpc) {
+        const size_t bytes = shm_rpc_map_bytes(rpc);
+        gpulink::shm_rpc_close(rpc);
+        munmap(rpc, bytes);
+      }
+      ::close(fd);
     }
-    ::close(fd);
+  } else if (slot) {
+    slot->release();  // caller's ref; table retains its ref
   }
 }
 
@@ -1403,6 +1459,7 @@ bool drain_ordered(bool require_open) {
   uint64_t owner = 0;
   int fd = -1;
   gpulink::ShmRpc* rpc = nullptr;
+  SharedRpcSlot* slot = nullptr;
   {
     std::lock_guard<std::mutex> hold(g_lock);
     if (require_open && g_opens == 0) return false;
@@ -1415,6 +1472,8 @@ bool drain_ordered(bool require_open) {
     owner = g_client;
     fd = g_ordered_fd;
     rpc = g_ordered_rpc;
+    slot = g_ordered_rpc_slot;
+    if (slot) slot->retain();
   }
   (void)owner;
   gpulink::Request rq{};
@@ -1427,7 +1486,7 @@ bool drain_ordered(bool require_open) {
   const bool ok = rpc ? gpulink::shm_rpc_exchange(rpc, rq, nullptr, rp, none, nullptr, thread_ending, fd)
                       : exchange(fd, rq, nullptr, rp, none);
   if (ok) g_ordered_dirty.store(false, std::memory_order_release);
-  give_ordered(fd, rpc, generation, ok);
+  give_ordered(fd, rpc, slot, generation, ok);
   return ok;
 }
 
@@ -1442,21 +1501,33 @@ void end_client() {
   for (int fd : g_connecting) shutdown(fd, SHUT_RDWR);
   g_connecting.clear();
   pool_watch_reset_locked(/*unmapped=*/true);
-  if (g_ordered_rpc) {
-    const size_t bytes = shm_rpc_map_bytes(g_ordered_rpc);
-    gpulink::shm_rpc_close(g_ordered_rpc);
-    if (!g_ordered_busy) munmap(g_ordered_rpc, bytes);
+  if (g_ordered_rpc_slot) {
+    SharedRpcSlot* slot = g_ordered_rpc_slot;
+    g_ordered_rpc_slot = nullptr;
     g_ordered_rpc = nullptr;
-  }
-  if (g_ordered_fd >= 0) {
-    if (g_ordered_busy) shutdown(g_ordered_fd, SHUT_RDWR);
-    else ::close(g_ordered_fd);
     g_ordered_fd = -1;
     g_ordered_busy = false;
+    gpulink::shm_rpc_close(slot->rpc);
+    shutdown(slot->fd, SHUT_RDWR);
+    slot->release();  // table's ref; in-flight ordered or WaitCompletions calls keep theirs
+  } else {
+    if (g_ordered_rpc) {
+      const size_t bytes = shm_rpc_map_bytes(g_ordered_rpc);
+      gpulink::shm_rpc_close(g_ordered_rpc);
+      if (!g_ordered_busy) munmap(g_ordered_rpc, bytes);
+      g_ordered_rpc = nullptr;
+    }
+    if (g_ordered_fd >= 0) {
+      if (g_ordered_busy) shutdown(g_ordered_fd, SHUT_RDWR);
+      else ::close(g_ordered_fd);
+      g_ordered_fd = -1;
+      g_ordered_busy = false;
+    }
   }
   g_one_way = false;
   g_shm_rpc_supported = false;
   g_shm_rpc_watch_supported = false;
+  g_shm_completions_supported = false;
   g_ordered_dirty.store(false, std::memory_order_relaxed);
   g_context = 0;
   g_queues.clear();
@@ -1695,7 +1766,8 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
       one_way = can_send_one_way_locked(op, selector, in, struct_in, out);
     }
     gpulink::ShmRpc* rpc = nullptr;
-    const int fd = take_ordered(&generation, &owner, &rpc, require_open,
+    SharedRpcSlot* slot = nullptr;
+    const int fd = take_ordered(&generation, &owner, &rpc, &slot, require_open,
                                 have_give_target ? &give_gen : nullptr,
                                 have_give_target ? &give_owner : nullptr);
     if (fd == -3) return 0;  // owning client ended; CONTEXT_CLOSE already reclaimed its pool blocks
@@ -1711,7 +1783,7 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
           rpc ? gpulink::shm_rpc_enqueue(rpc, rq, struct_in.data(), nullptr, thread_ending, fd)
               : send_only(fd, rq, struct_in.data());
       if (sent) g_ordered_dirty.store(true, std::memory_order_release);
-      give_ordered(fd, rpc, generation, sent);
+      give_ordered(fd, rpc, slot, generation, sent);
       return sent ? 0 : kIOReturnAborted;
     }
     answered = rpc ? gpulink::shm_rpc_exchange(rpc, rq, struct_in.data(), rp, struct_out, &submitted,
@@ -1720,12 +1792,28 @@ int32_t host_method(uint32_t selector, std::span<const uint64_t> in, const std::
     if (answered) g_ordered_dirty.store(false, std::memory_order_release);
     if (unconfirmed && submitted && (!answered || rp.result == kIOReturnAborted))
       *unconfirmed = owner;
-    give_ordered(fd, rpc, generation, answered);
+    give_ordered(fd, rpc, slot, generation, answered);
   } else {
     if (op == gpulink::kMethod && selector == kRgfxSelWaitCompletions &&
-        g_pool_watch_active.load(std::memory_order_relaxed) != 0) {
-      std::lock_guard<std::mutex> hold(g_lock);
-      pool_watch_flush_pending_locked();
+        (in.size() == 1 || in.size() == 2) && out.size() == 1) {
+      SharedRpcSlot* slot = nullptr;
+      {
+        std::lock_guard<std::mutex> hold(g_lock);
+        if (require_open && g_opens == 0) return kIOReturnNotOpen;
+        if (g_shm_completions_supported && g_ordered_rpc_slot) {
+          slot = g_ordered_rpc_slot;
+          slot->retain();
+        }
+      }
+      if (slot) {
+        uint64_t wakes = 0;
+        const bool ok =
+            gpulink::shm_rpc_wait_completions(slot->rpc, in[0], &wakes, thread_ending, slot->fd);
+        slot->release();
+        out[0] = wakes;
+        struct_out.clear();
+        return ok ? 0 : kIOReturnNotOpen;
+      }
     }
     if (selector != kRgfxSelWaitCompletions && !drain_ordered(require_open)) {
       std::lock_guard<std::mutex> hold(g_lock);
@@ -2145,8 +2233,15 @@ void reset_after_fork() {
     for (int fd : g_idle) ::close(fd);
     for (int fd : g_busy) ::close(fd);
     for (int fd : g_connecting) ::close(fd);
-    if (g_ordered_rpc) munmap(g_ordered_rpc, shm_rpc_map_bytes(g_ordered_rpc));
-    if (g_ordered_fd >= 0) ::close(g_ordered_fd);
+    if (g_ordered_rpc_slot) {
+      if (g_ordered_rpc_slot->rpc) munmap(g_ordered_rpc_slot->rpc, g_ordered_rpc_slot->bytes);
+      if (g_ordered_rpc_slot->fd >= 0) ::close(g_ordered_rpc_slot->fd);
+      delete g_ordered_rpc_slot;
+      g_ordered_rpc_slot = nullptr;
+    } else {
+      if (g_ordered_rpc) munmap(g_ordered_rpc, shm_rpc_map_bytes(g_ordered_rpc));
+      if (g_ordered_fd >= 0) ::close(g_ordered_fd);
+    }
     g_idle.clear();
     g_busy.clear();
     g_connecting.clear();
@@ -2156,6 +2251,7 @@ void reset_after_fork() {
     g_one_way = false;
     g_shm_rpc_supported = false;
     g_shm_rpc_watch_supported = false;
+    g_shm_completions_supported = false;
     g_ordered_dirty.store(false, std::memory_order_relaxed);
     g_context = 0;
     g_queues.clear();

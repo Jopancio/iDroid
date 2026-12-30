@@ -415,6 +415,8 @@ struct Client {
   uint32_t first_unit = 0, units = 0;  // its run of the GPU's addresses (RgfxContextSlots.hpp)
   std::map<uint64_t, uint64_t> blocks;  // region offset -> bytes
   std::map<uint64_t, uint64_t> pool_blocks;  // pool offset -> bytes
+  gpulink::ShmRpc* shm_rpc = nullptr;  // guarded by Host::lock_
+  uint32_t shm_rpc_refs = 0;           // guarded by Host::lock_: pins shm_rpc across futex wake
   gpulink::ShmRpcWatch* watch_rpc = nullptr;  // guarded by Host::pool_watch_lock_
   // Under blocks_lock_. A guest can retry a failed allocation thousands of times a second.
   uint64_t block_misses = 0, last_miss_log_ns = 0;
@@ -739,7 +741,8 @@ class Host {
           rp.client = client->id;
           rp.key = client->key;
           rp.scalars_out = 1;
-          rp.out[0] = gpulink::kOpenOneWay | gpulink::kOpenShmRpc | gpulink::kOpenShmRpcWatch;
+          rp.out[0] = gpulink::kOpenOneWay | gpulink::kOpenShmRpc | gpulink::kOpenShmRpcWatch |
+                      gpulink::kOpenShmCompletions;
           pass_fd = region_fd_;
           break;
         case gpulink::kAttach:
@@ -1035,9 +1038,15 @@ class Host {
           } else {
             gpulink::shm_rpc_init(rpc);
           }
-          if (peer) {
+          bool attached_comp = false;
+          {
             std::lock_guard<std::mutex> hold(lock_);
-            shm_rpcs_[peer->id] = {rpc, peer};
+            if (peer) shm_rpcs_[peer->id] = {rpc, peer};
+            if (!client->shm_rpc) {
+              client->shm_rpc = rpc;
+              (void)gpulink::shm_rpc_publish_completion(rpc, client->wakes);
+              attached_comp = true;
+            }
           }
           if (watch) attach_pool_watch_rpc(*client, watch);
           rp.scalars_out = 1;
@@ -1048,9 +1057,14 @@ class Host {
           if (sent) serve_shm_rpc(*client, fd, peer.get(), rpc);
           gpulink::shm_rpc_close(rpc);
           if (watch) detach_pool_watch_rpc(*client, watch);
-          if (peer) {
-            std::lock_guard<std::mutex> hold(lock_);
-            shm_rpcs_.erase(peer->id);
+          {
+            std::unique_lock<std::mutex> hold(lock_);
+            if (peer) shm_rpcs_.erase(peer->id);
+            if (attached_comp) {
+              if (client->shm_rpc == rpc) client->shm_rpc = nullptr;
+              client->wakes_changed.notify_all();
+              client->wakes_changed.wait(hold, [&] { return client->shm_rpc_refs == 0; });
+            }
           }
           munmap(mapped, map_bytes);
           goto serve_done;
@@ -1460,6 +1474,7 @@ class Host {
       }
       take_display_ring();
       std::vector<std::string> deferred_logs;
+      std::vector<std::pair<Client*, gpulink::ShmRpc*>> wakes_to_send;
       {
         std::lock_guard<std::mutex> hold(lock_);
         for (auto& [id, c] : clients_) {
@@ -1477,7 +1492,20 @@ class Host {
               client_woke = true;
             }
           }
-          if (client_woke) c->wakes_changed.notify_all();
+          if (client_woke) {
+            if (c->shm_rpc && gpulink::shm_rpc_publish_completion(c->shm_rpc, c->wakes)) {
+              ++c->shm_rpc_refs;
+              wakes_to_send.push_back({c.get(), c->shm_rpc});
+            }
+            c->wakes_changed.notify_all();
+          }
+        }
+      }
+      if (!wakes_to_send.empty()) {
+        for (auto& [c, rpc] : wakes_to_send) gpulink::shm_rpc_wake_completion(rpc);
+        std::lock_guard<std::mutex> hold(lock_);
+        for (auto& [c, rpc] : wakes_to_send) {
+          if (--c->shm_rpc_refs == 0) c->wakes_changed.notify_all();
         }
       }
       for (const std::string& line : deferred_logs) say("%s", line.c_str());
@@ -1804,20 +1832,37 @@ class Host {
   // end at the last.
   void detach(Client* c) {
     bool closer = false;
+    gpulink::ShmRpc* wake_rpc = nullptr;
     {
       std::unique_lock<std::mutex> hold(lock_);
       if (!c->closed) {
         c->closed = true;
+        if (c->shm_rpc) {
+          c->shm_rpc->closed.store(1, std::memory_order_seq_cst);
+          if (gpulink::shm_rpc_publish_completion(c->shm_rpc, c->wakes)) {
+            wake_rpc = c->shm_rpc;
+            ++c->shm_rpc_refs;
+          }
+        }
         queue_waiters_.cancel(c->id);
         closer = true;
         c->wakes_changed.notify_all();
         deferred_changed_.notify_all();
         for (auto& [seqno, waiter] : waiters_) waiter.changed.notify_one();
-        // Its calls in flight leave first: each sees the close at its next look.
-        c->wakes_changed.wait(hold, [&] { return c->calls == 0; });
       }
     }
-    if (closer) close_context(*c);
+    if (wake_rpc) {
+      gpulink::shm_rpc_wake_completion(wake_rpc);
+      std::lock_guard<std::mutex> hold(lock_);
+      if (--c->shm_rpc_refs == 0) c->wakes_changed.notify_all();
+    }
+    if (closer) {
+      std::unique_lock<std::mutex> hold(lock_);
+      // Its calls in flight leave first: each sees the close at its next look.
+      c->wakes_changed.wait(hold, [&] { return c->calls == 0; });
+      hold.unlock();
+      close_context(*c);
+    }
     std::lock_guard<std::mutex> hold(lock_);
     if (closer) c->drained = true;
     if (--c->connections == 0) {
