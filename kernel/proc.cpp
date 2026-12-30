@@ -70,6 +70,9 @@ namespace idroid {
 extern char g_exe_path[1024];
 }
 
+// Read by the getpid fast path in kernel/entry.S.
+extern "C" __attribute__((visibility("hidden"))) int32_t g_fast_guest_pid = 0;
+
 namespace idroid::proc {
 // A knote lives in its owner's private address space. Keep its last status
 // in shared memory so collection in another process can precede delivery.
@@ -971,6 +974,7 @@ void init_first(int32_t pid) {
                      .count();
   g_self = 0;
   g_task_hold = &self().hold;
+  __atomic_store_n(&g_fast_guest_pid, self().pid, __ATOMIC_RELEASE);
 }
 
 int32_t self_pid() { return self().pid; }
@@ -1682,6 +1686,8 @@ static void clear_assumed_identity();
     const char* base = strrchr(resolved, '/');
     prctl(PR_SET_NAME, base ? base + 1 : resolved, 0, 0, 0);
     log_program(base ? base + 1 : resolved);
+    __atomic_store_n(&g_fast_guest_pid, self().pid, __ATOMIC_RELEASE);
+    update_fast_trivial_svc();
     ipc::set_task_comm(ipc::current_task(), base ? base + 1 : resolved);
     // A simulated headset can present plain black frames for many seconds
     // before Home exists. Tell the panel when these two system apps start.
@@ -4014,6 +4020,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     g_self = pslot;
     g_task_hold = &self().hold;
     claim_reservation_or_exit(pslot, pid);
+    __atomic_store_n(&g_fast_guest_pid, pid, __ATOMIC_RELEASE);
     ipc::become_task(slot);
     threads::reset_after_fork();
     g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)
@@ -4293,6 +4300,7 @@ trap::Sys fork() {
   g_self = pslot;
   g_task_hold = &self().hold;
   claim_reservation_or_exit(pslot, pid);
+  __atomic_store_n(&g_fast_guest_pid, pid, __ATOMIC_RELEASE);
   ipc::become_task(slot);
   threads::reset_after_fork();
   g_ending.store(0, std::memory_order_relaxed);  // (another thread of the parent's may have begun to end it)

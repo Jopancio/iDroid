@@ -119,30 +119,51 @@ idroid_enter_guest_state:
     .globl idroid_fast_svc_entry
     .type idroid_fast_svc_entry, %function
 idroid_fast_svc_entry:
-    // Zero-context-save fast path for mach_absolute_time (-3) and mach_continuous_time (-4).
-    // Preserves NZCV, TPIDR_EL0, SP, Q0..Q31, and all GPRs except x0 (result) and x17
-    // (trampoline scratch).
-    ldr  w16, [x17, #TH_TMP16]
+    // Zero-context-save fast paths for mach_absolute_time (-3), mach_continuous_time (-4),
+    // task_self_trap (-28), host_self_trap (-29), and getpid (20).
+    // Preserves TPIDR_EL0, SP, Q0..Q31, NZCV (getpid clears C on BSD success), and all GPRs
+    // except x0 (result) and x17 (trampoline scratch).
+    // Match trap.cpp: w16 for the ARM fast time traps (-3/-4), full 64-bit x16 for Mach
+    // traps (-28/-29) and BSD getpid (20). Use add/sub + cbz so guest NZCV is untouched on
+    // every bailout to .Lfast_svc_slow.
+    ldr  x16, [x17, #TH_TMP16]
     add  w15, w16, #3
-    cbz  w15, .Lfast_time
+    cbz  w15, .Lfast_check_time
     add  w15, w16, #4
-    cbz  w15, .Lfast_time
+    cbz  w15, .Lfast_check_time
+    add  x15, x16, #28
+    cbz  x15, .Lfast_check_trivial
+    add  x15, x16, #29
+    cbz  x15, .Lfast_check_trivial
+    sub  x15, x16, #20
+    cbz  x15, .Lfast_check_trivial
     b    .Lfast_svc_slow
 
-.Lfast_time:
+.Lfast_check_time:
+    adrp x15, g_fast_time_mode
+    ldr  w15, [x15, :lo12:g_fast_time_mode]
+    cbz  w15, .Lfast_svc_slow
+    b    .Lfast_pending_check
+
+.Lfast_check_trivial:
+    adrp x15, g_fast_trivial_svc
+    ldrb w15, [x15, :lo12:g_fast_trivial_svc]
+    cbz  w15, .Lfast_svc_slow
+
+.Lfast_pending_check:
     // Bail to the slow path (preserving guest x0 and NZCV) if thread suspend, a hold of the
     // process (pid_suspend), child auto-reap, or any unmasked guest signal is pending, so
-    // tight clock loops cannot defer signal delivery or suspend. Auto-reap is checked as
+    // tight loops cannot defer signal delivery or suspend. Auto-reap is checked as
     // call_leave() does: with SIGCHLD ignored, a later child exit only sets the process's
     // child_exited flag, so the slow path must run whenever auto-reaping is on.
     ldr  w15, [x17, #TH_SUSPEND]
     cbnz w15, .Lfast_svc_slow
     adrp x15, g_task_hold
     ldr  x15, [x15, :lo12:g_task_hold]
-    cbz  x15, .Lfast_time_no_hold
+    cbz  x15, .Lfast_no_hold
     ldr  w15, [x15]                     // TaskHold::held
     cbnz w15, .Lfast_svc_slow
-.Lfast_time_no_hold:
+.Lfast_no_hold:
     adrp x15, g_need_reap_children
     ldrb w15, [x15, :lo12:g_need_reap_children]
     cbnz w15, .Lfast_svc_slow
@@ -153,14 +174,25 @@ idroid_fast_svc_entry:
     adrp x16, g_pending_guest_sigs
     ldr  w16, [x16, :lo12:g_pending_guest_sigs]
     orr  w15, w15, w16
-    cbz  w15, .Lfast_time_no_sig
+    cbz  w15, .Lfast_no_sig
     ldr  w16, [x17, #TH_SIGMASK]
     bic  w15, w15, w16
     cbnz w15, .Lfast_svc_slow
-.Lfast_time_no_sig:
-    adrp x15, g_fast_time_mode
-    ldr  w15, [x15, :lo12:g_fast_time_mode]
-    cbz  w15, .Lfast_svc_slow
+.Lfast_no_sig:
+    ldr  x16, [x17, #TH_TMP16]
+    add  w15, w16, #3
+    cbz  w15, .Lfast_time
+    add  w15, w16, #4
+    cbz  w15, .Lfast_time
+    add  x15, x16, #28
+    cbz  x15, .Lfast_task_self
+    add  x15, x16, #29
+    cbz  x15, .Lfast_host_self
+    sub  x15, x16, #20
+    cbz  x15, .Lfast_getpid
+    b    .Lfast_svc_slow
+
+.Lfast_time:
     isb
     mrs  x0, cntvct_el0
     adrp x16, g_fast_time_boot_cnt
@@ -175,6 +207,27 @@ idroid_fast_svc_entry:
     movz x15, #0x3600
     movk x15, #0x016e, lsl #16
     add  x0, x0, x15
+    b    .Lfast_svc_ret
+
+.Lfast_task_self:
+    mov  x0, #0x103                     // ipc::kTaskName
+    b    .Lfast_svc_ret
+
+.Lfast_host_self:
+    mov  x0, #0x203                     // ipc::kHostName
+    b    .Lfast_svc_ret
+
+.Lfast_getpid:
+    adrp x15, g_fast_guest_pid
+    ldrsw x15, [x15, :lo12:g_fast_guest_pid]
+    cbz  w15, .Lfast_svc_slow
+    tbnz w15, #31, .Lfast_svc_slow
+    mov  x0, x15
+    mrs  x15, nzcv
+    bic  x15, x15, #(1 << 29)           // clear carry flag on BSD success
+    msr  nzcv, x15
+
+.Lfast_svc_ret:
     ldr  x15, [x17, #TH_TMP15]
     ldr  x16, [x17, #TH_TMP16]
     ldr  x17, [x17, #TH_FAST_MC + MC_PC]

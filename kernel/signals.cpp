@@ -61,6 +61,8 @@ extern "C" __attribute__((visibility("hidden"))) uint8_t g_need_reap_children = 
 // Read by the clock fast path in entry.S as one byte, like g_need_reap_children.
 extern "C" __attribute__((visibility("hidden"))) std::atomic<bool> g_sigchld_autoreap{false};
 static_assert(sizeof(std::atomic<bool>) == 1 && std::atomic<bool>::is_always_lock_free);
+// Gates the zero-save fast paths for task_self_trap, host_self_trap, and getpid in entry.S.
+extern "C" __attribute__((visibility("hidden"))) uint8_t g_fast_trivial_svc = 0;
 
 namespace idroid {
 namespace d = darwin;
@@ -2337,6 +2339,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
 
 void probe_add(uint64_t addr, int hits, int reg, int64_t off, int64_t off2) {
   if (g_nprobes < 64) g_probes[g_nprobes++] = {addr, 0, 0, hits, false, false, reg, off, off2};
+  update_fast_trivial_svc();
 }
 
 bool g_probes_on = false;
@@ -2391,8 +2394,13 @@ void probes_enable(bool on) {
               avc::active.create_session ? 1 : 32);
     probes_arm();
   }
+  update_fast_trivial_svc();
 }
 bool probes_configured() { return g_nprobes > 0 || g_npokes > 0; }
+void update_fast_trivial_svc() {
+  const bool allow = !log_on(Log::kTrap) && !log_on(Log::kEnter) && !g_nprobes && !g_npokes;
+  __atomic_store_n(&g_fast_trivial_svc, allow ? 1u : 0u, __ATOMIC_RELEASE);
+}
 void probe_tick() {
   if (g_probes_on && (g_nprobes || g_npokes) && g_probe_traps.fetch_add(1) == g_probe_after) probes_arm();
 }
@@ -2404,6 +2412,7 @@ Poke g_pokes[16];
 int g_npokes = 0;
 void poke_add(uint64_t addr, uint32_t insn) {
   if (g_npokes < 16) g_pokes[g_npokes++] = {addr, insn};
+  update_fast_trivial_svc();
 }
 
 // Do not copy a half-restored instruction or another thread's held flag into a child.
@@ -2428,6 +2437,7 @@ void probes_arm() {
     if (!g_decoder_registration)
       logf("ikernel: probe %#llx (%#x): %s", (unsigned long long)p.addr, p.orig, p.armed ? "armed" : "cannot write");
   }
+  update_fast_trivial_svc();
 }
 
 void install_signal_handlers() {
@@ -2455,6 +2465,7 @@ void install_signal_handlers() {
   sa.sa_flags |= SA_RESTART;
   if (sigaction(kDumpSignal, &sa, nullptr) != 0) fatal("sigaction %d", kDumpSignal);
   dump_signal_mask(SIG_BLOCK);
+  update_fast_trivial_svc();
 }
 
 // The action the guest has for a signal. One it never set is SIG_IGN if the host ignores the
@@ -2933,6 +2944,7 @@ void guest_signals_on_fork(ThreadHost* th) {
     th->unstarted = 0;
     th->cancel_flags = pthread_cancel::kInitialFlags;
   }
+  update_fast_trivial_svc();
 }
 
 void guest_signals_on_exec(ThreadHost* th) {
@@ -2971,6 +2983,7 @@ void guest_signals_on_exec(ThreadHost* th) {
     th->unstarted = 0;
     th->cancel_flags = pthread_cancel::kInitialFlags;
   }
+  update_fast_trivial_svc();
 }
 
 void install_seccomp() {
