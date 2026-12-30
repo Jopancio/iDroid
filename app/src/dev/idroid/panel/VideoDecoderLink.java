@@ -37,6 +37,7 @@ final class VideoDecoderLink implements Closeable {
     private static final String TAG = "iDroidVideo";
     private static final int EOS = MediaCodec.BUFFER_FLAG_END_OF_STREAM;
     private static final int PAUSE_MS = 5 * 60 * 1000;
+    static final int MAX_SESSIONS = 4;
     private final File path;
     private final boolean mac;
     private final int available;
@@ -71,9 +72,9 @@ final class VideoDecoderLink implements Closeable {
         if (requested.isEmpty()) return null;
         VideoDecoderLink link = listen(home, mac);
         if (link != null) {
-            // macOS queries VT's hardware registrations before creating
-            // a factory. Do not register codecs available only in software.
-            if (mac) requested.removeIf(flag -> !link.supportsFlag(flag));
+            // Register only codecs backed by hardware MediaCodec decoders so
+            // unsupported codecs gracefully fall back to the guest decoder.
+            requested.removeIf(flag -> !link.supportsFlag(flag));
             if (requested.isEmpty()) {
                 link.close();
                 return null;
@@ -153,10 +154,9 @@ final class VideoDecoderLink implements Closeable {
             while (!closed) {
                 LocalSocket peer = listener.accept();
                 synchronized (this) {
-                    // The macOS wallpaper player prepares the next loop while
-                    // the current one is still playing. Never queue a new
-                    // request behind a paused player.
-                    if (closed || current.size() >= (mac ? 2 : 1)) {
+                    // Keep multiple hardware sessions open so feed preloading
+                    // (or macOS wallpaper loops) and active playback never stall.
+                    if (closed || current.size() >= MAX_SESSIONS) {
                         peer.close();
                         continue;
                     }
@@ -217,8 +217,10 @@ final class VideoDecoderLink implements Closeable {
         boolean avc = supports(MediaFormat.MIMETYPE_VIDEO_AVC, false);
         boolean main = Build.VERSION.SDK_INT >= 33 && supports(MediaFormat.MIMETYPE_VIDEO_HEVC, false);
         int mask = AvcProtocol.admission(avc, main, main && supports(MediaFormat.MIMETYPE_VIDEO_HEVC, true));
-        if (mac) {
+        if (mac || (mask & (AvcProtocol.AVC | AvcProtocol.HEVC)) != 0) {
             mask |= AvcProtocol.SURFACES;
+        }
+        if (mac) {
             if ((mask & AvcProtocol.HEVC) != 0) mask |= AvcProtocol.AERIAL;
             if (supports(MediaFormat.MIMETYPE_VIDEO_VP9, false)) mask |= AvcProtocol.VP9;
             if (supports(MediaFormat.MIMETYPE_VIDEO_AV1, false)) mask |= AvcProtocol.AV1;
@@ -378,7 +380,6 @@ final class VideoDecoderLink implements Closeable {
         void run(LocalSocket socket, DataInputStream in, int magic, AerialDecoder aerial)
                 throws IOException, ErrnoException {
             stream = new AvcProtocol(in, magic, aerial != null);
-            if (stream.surfaces && !mac) throw new IOException("Unexpected surface request");
             if ((stream.vp9 && (available & AvcProtocol.VP9) == 0)
                     || (stream.av1 && (available & AvcProtocol.AV1) == 0))
                 throw new IOException("Unsupported video codec");

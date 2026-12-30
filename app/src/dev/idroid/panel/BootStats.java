@@ -58,7 +58,8 @@ final class BootStats {
         if ("--direct-lookup".equals(arg) || "--carplay-bluetooth".equals(arg) || "--carplay".equals(arg)
                 || "--no-carplay".equals(arg)) return 1;
         return "--no-qos-nice".equals(arg) || "--packages".equals(arg)
-                || "--tweaks".equals(arg) || decoderFlag(arg) || "--pacga-trap".equals(arg)
+                || "--tweaks".equals(arg) || decoderFlag(arg) || "--no-video-decoder".equals(arg)
+                || "--pacga-trap".equals(arg)
                 || "--home-cores".equals(arg) || "--adaptive-phase".equals(arg)
                 || "--no-frame-pace".equals(arg) ? 1 : 2;
     }

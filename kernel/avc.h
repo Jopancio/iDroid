@@ -18,6 +18,7 @@ inline unsigned requested = 0;
 inline std::atomic<unsigned> registered{0};
 inline std::atomic<int> mac_reg_state{0};  // 0 = uninit, 1 = registering, 2 = done
 inline std::atomic<bool> ios_hevc_hooked{false};
+inline std::atomic<bool> surfaces_admitted{false};
 inline constexpr char kService[] = "/usr/libexec/videocodecd";
 inline constexpr char kMacWebKitGpuSuffix[] =
     "/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.GPU.xpc/Contents/MacOS/com.apple.WebKit.GPU";

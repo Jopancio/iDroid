@@ -435,8 +435,13 @@ final class Kernel {
         ended.delete();  // what an earlier system said as it ended
         final int thisBoot = generation;
         if (device == Device.PHONE || device == Device.MAC) {
-            video = VideoDecoderLink.forBoot(home, decoders, device == Device.MAC);
-            if (video != null) cmd.addAll(beforeExtra, decoders);
+            if (decoders != null && decoders.isEmpty() && device == Device.PHONE && !safe && program.isEmpty()) {
+                decoders.add("--avc-decoder");
+                decoders.add("--hevc-decoder");
+            }
+            java.util.List<String> activeDecoders = decoders != null ? decoders : java.util.Collections.emptyList();
+            video = VideoDecoderLink.forBoot(home, activeDecoders, device == Device.MAC);
+            if (video != null) cmd.addAll(beforeExtra, activeDecoders);
         }
         try {
             LogShare.beforeBoot(home);
@@ -486,13 +491,19 @@ final class Kernel {
     // A value or an argument to a guest executable is not a request to start a listener.
     private static java.util.List<String> takeDecoderOptions(java.util.List<String> args, boolean mac) {
         java.util.List<String> requested = new java.util.ArrayList<>();
+        boolean disabled = false;
         for (int i = 0; i < args.size() && args.get(i).startsWith("-"); ) {
-            if (BootStats.decoderFlag(args.get(i))) {
+            String option = args.get(i);
+            if ("--".equals(option)) break;
+            if ("--no-video-decoder".equals(option)) {
+                args.remove(i);
+                disabled = true;
+            } else if (BootStats.decoderFlag(option)) {
                 String flag = args.remove(i);
                 if (mac || "--avc-decoder".equals(flag) || "--hevc-decoder".equals(flag)) requested.add(flag);
-            } else i += BootStats.optionWidth(args.get(i));
+            } else i += BootStats.optionWidth(option);
         }
-        return requested;
+        return disabled ? null : requested;
     }
 
     private static void closeVideo() {

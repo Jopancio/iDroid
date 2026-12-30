@@ -258,7 +258,7 @@ bool folder_provider() {
 // A decoder can fill a locked IOSurface in place. Only send the device
 // RAM to the app's authenticated video socket, never an arbitrary fd.
 Sys send_video_surface(int fd, uint64_t arg) {
-  if (!avc::active.mac || !avc::registered.load() || !arg) return Sys::fail(d::EINVAL_);
+  if (!avc::registered.load() || !arg) return Sys::fail(d::EINVAL_);
   sockaddr_un peer{};
   socklen_t len = sizeof(peer);
   ucred owner{};
@@ -344,6 +344,7 @@ Sys open_bridge(int flags, const char* name, uint8_t stream, unsigned decoder = 
         return Sys::fail(d::EBUSY_);
       }
     }
+    avc::surfaces_admitted.store((admitted & avc::kSurfaces) != 0, std::memory_order_release);
   }
   // Bridge sockets stand in for host devices (AVC decoder, camera): a disconnected
   // host must report EPIPE instead of killing the media daemon with SIGPIPE.
