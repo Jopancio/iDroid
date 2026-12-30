@@ -1721,8 +1721,7 @@ struct StagedMsg {
 // Validation errors (scan_err, mem_err, body_err) are deferred so commit_staged_msg preserves
 // exact XNU error ordering: voucher -> local -> scan -> descriptors (0..count-1) -> body.
 uint64_t stage_task_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t id,
-                        int32_t sender_pid, int32_t sender_asid, int32_t sender_auid,
-                        StagedMsg* out) {
+                        int32_t sender_asid, int32_t sender_auid, StagedMsg* out) {
   out->extra_descs.clear();
   out->ool_port_names.clear();
   out->ndesc_scanned = 0;
@@ -1789,7 +1788,6 @@ uint64_t stage_task_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32
   Msg* m = shm::make<Msg>();
   m->complex = (bits & 0x80000000u) != 0;
   m->id = id;
-  m->sender_pid = sender_pid;
   const auto cr = proc::cred();
   m->sender_uid = cr.euid;
   m->sender_gid = cr.egid;
@@ -5331,7 +5329,6 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     const bool use_staged = (a.bits & 0x80000000u) != 0 || a.send_size > 24 + sizeof(Msg::small_body);
     int32_t pre_asid = 0;
     int32_t pre_auid = 0;
-    int32_t pre_pid = -1;
     uint8_t fast_body[sizeof(Msg::small_body)];
     bool fast_body_ok = false;
     // Declared strictly outside any IpcHold scope so ~StagedMsg() always frees arena buffers
@@ -5381,10 +5378,8 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     if (kind == mig::Kobj::kNone) {
       pre_asid = proc::asid();
       pre_auid = trap::audit_auid_of(pre_asid);
-      pre_pid = proc::self_pid();
       if (use_staged) {
-        (void)stage_task_msg(buf, a.send_size, a.bits, a.id, pre_pid, pre_asid, pre_auid,
-                             &staged);
+        (void)stage_task_msg(buf, a.send_size, a.bits, a.id, pre_asid, pre_auid, &staged);
       } else {
         const uint32_t body_len = a.send_size - 24;
         fast_body_ok = body_len == 0 ? true : trap::copy_in(fast_body, a.buf + 24, body_len);

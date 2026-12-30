@@ -182,9 +182,9 @@ jobs:
           set -e
           scripts/test-host.sh build
           CXX="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
-          "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -static \
+          "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -static -Ikernel \
             tests/host/homecorestest.cpp -o build/host/homecorestest
-          "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -static \
+          "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -static -Ikernel \
             tests/host/shmcompletiontest.cpp -o build/host/shmcompletiontest
           ) 2>&1 | tee "$RUNNER_TEMP/host-build.log" || {
             MSG=$(tail -n 25 "$RUNNER_TEMP/host-build.log" | sed 's/%/%25/g; s/\r//g')
