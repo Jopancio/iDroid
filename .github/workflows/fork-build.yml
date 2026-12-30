@@ -411,6 +411,25 @@ jobs:
           else
             echo "::warning::no ANDROID_KEYSTORE secret: signed with a key made for this run"
           fi
+      - name: Prepare side-by-side package ID (dev.idroid.panel.perf)
+        run: |
+          set -euo pipefail
+          PKG="dev.idroid.panel.perf"
+          sed -i \
+            -e 's/android:label="iDroid"/android:label="iDroid Perf"/' \
+            -e "s/android:taskAffinity=\"dev\\.idroid\\.panel\\./android:taskAffinity=\"${PKG}./g" \
+            -e "s/android:authorities=\"dev\\.idroid\\.panel\\./android:authorities=\"${PKG}./g" \
+            app/AndroidManifest.xml
+          sed -i \
+            -e "s/android:targetPackage=\"dev\\.idroid\\.panel\"/android:targetPackage=\"${PKG}\"/" \
+            app/res/xml/shortcuts.xml
+          sed -i "s/\"dev\\.idroid\\.panel\\.airdrop\"/\"${PKG}.airdrop\"/g" app/src/dev/idroid/panel/AirDropProvider.java
+          sed -i "s/\"dev\\.idroid\\.panel\\.logs\"/\"${PKG}.logs\"/g" app/src/dev/idroid/panel/LogProvider.java
+          sed -i "s/\"dev\\.idroid\\.panel\\.files\"/\"${PKG}.files\"/g" app/src/dev/idroid/panel/IosFiles.java
+          sed -i "s/\"dev\\.idroid\\.panel\\.privilege\"/\"${PKG}.privilege\"/g" app/src/dev/idroid/panel/PrivilegeBinderProvider.java
+          sed -i "s/PACKAGE_ID = \"dev\\.idroid\\.panel\"/PACKAGE_ID = \"${PKG}\"/" app/src/dev/idroid/panel/MacDesktop.java
+          sed -i "s|\"\$AAPT2\" link --debug-mode|\"\$AAPT2\" link --debug-mode --rename-manifest-package ${PKG}|" scripts/build-apk.sh
+          grep -q -- "--rename-manifest-package ${PKG}" scripts/build-apk.sh
       - name: APK
         id: apk
         run: |
@@ -446,8 +465,17 @@ jobs:
             grep -q "$asset\$" build/apk-contents.txt ||
               { echo "::error::APK has no $asset"; exit 1; }
           done
+          BT_DIR="$ANDROID_HOME/build-tools/$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -1)"
+          BADGING="$("$BT_DIR/aapt2" dump badging build/apk/idroid.apk)"
+          echo "$BADGING" | grep -q "package: name='dev.idroid.panel.perf'" || { echo "::error::APK package name mismatch"; exit 1; }
+          echo "$BADGING" | grep -q "launchable-activity: name='dev.idroid.panel.MainActivity'" || { echo "::error::APK launchable activity mismatch"; exit 1; }
+          echo "$BADGING" | grep -q "application-label:'iDroid Perf'" || { echo "::error::APK label mismatch"; exit 1; }
+          if "$BT_DIR/aapt2" dump xmltree build/apk/idroid.apk --file AndroidManifest.xml | grep -Eq '"dev\.idroid\.panel\.(watchsettings|logs|airdrop|privilege|shizuku|files)"'; then
+            echo "::error::APK still contains conflicting dev.idroid.panel provider authority"
+            exit 1
+          fi
           echo "version=$(sed -n 's/^build-apk.sh: version \([^ ]*\) .*/\1/p' build/apk.log)" >> "$GITHUB_OUTPUT"
-          NAME=iDroid-$(git rev-parse --short HEAD)
+          NAME=iDroid-perf-$(git rev-parse --short HEAD)
           mkdir -p out && cp build/apk/idroid.apk "out/$NAME.apk"
           (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256")
           echo "NAME=$NAME" >> "$GITHUB_ENV"
