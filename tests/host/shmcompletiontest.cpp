@@ -2,6 +2,7 @@
 
 // Unit tests for ShmRpc shared-memory completion futex state and helpers.
 #include <sys/mman.h>
+#include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
@@ -34,10 +35,12 @@ void check(bool ok, const char* label) {
   if (!ok) ++failures;
 }
 
-int64_t now_ms() {
+int64_t now_us() {
   using namespace std::chrono;
-  return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+  return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
+
+int64_t now_ms() { return now_us() / 1000; }
 
 }  // namespace
 
@@ -88,45 +91,57 @@ int main() {
   }
 
   // 4) Wake during futex wait (10 ms delay >> 20 us spin window).
+  // Bound post-publish latency strictly below the 50 ms futex timeout so removing
+  // shm_rpc_wake_completion() reliably fails this test.
   {
     shm_rpc_init(rpc);
     std::atomic<bool> wake_reported{false};
+    std::atomic<int64_t> fired_us{0};
     std::thread notifier([&] {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      fired_us.store(now_us(), std::memory_order_release);
       const bool need = shm_rpc_publish_completion(rpc, 42);
       wake_reported.store(need, std::memory_order_release);
       if (need) shm_rpc_wake_completion(rpc);
     });
     uint64_t out = 0;
-    const int64_t t0 = now_ms();
+    const int64_t t0_us = now_us();
     const bool ok = shm_rpc_wait_completions(rpc, 0, &out, [] { return false; });
-    const int64_t elapsed = now_ms() - t0;
+    const int64_t wake_us = now_us();
     notifier.join();
-    check(ok && out == 42 && wake_reported.load() && elapsed >= 5 && elapsed < 200,
-          "delayed publish+wake wakes futex waiter promptly");
+    const int64_t total_us = wake_us - t0_us;
+    const int64_t post_us = wake_us - fired_us.load(std::memory_order_acquire);
+    check(ok && out == 42 && wake_reported.load() && rpc->comp_waiters.load() == 0 &&
+              total_us >= 5000 && total_us < 40000 && post_us < 25000,
+          "delayed publish+wake wakes futex waiter promptly (well below 50 ms timeout)");
   }
 
-  // 5) shm_rpc_close aborts a sleeping waiter cleanly.
+  // 5) shm_rpc_close aborts a sleeping waiter cleanly, well below the 50 ms timeout.
   {
     shm_rpc_init(rpc);
+    std::atomic<int64_t> fired_us{0};
     std::thread closer([&] {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      fired_us.store(now_us(), std::memory_order_release);
       shm_rpc_close(rpc);
     });
     uint64_t out = 99;
-    const int64_t t0 = now_ms();
+    const int64_t t0_us = now_us();
     const bool ok = shm_rpc_wait_completions(rpc, 0, &out, [] { return false; });
-    const int64_t elapsed = now_ms() - t0;
+    const int64_t wake_us = now_us();
     closer.join();
-    check(!ok && out == 0 && elapsed < 200,
-          "shm_rpc_close aborts sleeping waiter cleanly");
+    const int64_t total_us = wake_us - t0_us;
+    const int64_t post_us = wake_us - fired_us.load(std::memory_order_acquire);
+    check(!ok && out == 0 && rpc->comp_waiters.load() == 0 &&
+              total_us < 40000 && post_us < 25000,
+          "shm_rpc_close aborts sleeping waiter cleanly (well below 50 ms timeout)");
   }
 
   // 6) Already-closed rpc returns false immediately.
   {
     uint64_t out = 99;
     const bool ok = shm_rpc_wait_completions(rpc, 0, &out, [] { return false; });
-    check(!ok && out == 0, "closed rpc returns false immediately");
+    check(!ok && out == 0 && rpc->comp_waiters.load() == 0, "closed rpc returns false immediately");
   }
 
   // 7) Stopping predicate aborts waiter cleanly.
@@ -140,7 +155,65 @@ int main() {
     uint64_t out = 99;
     const bool ok = shm_rpc_wait_completions(rpc, 0, &out, [&] { return stop.load(); });
     stopper.join();
-    check(!ok && out == 0, "stopping predicate aborts waiter cleanly");
+    check(!ok && out == 0 && rpc->comp_waiters.load() == 0, "stopping predicate aborts waiter cleanly");
+  }
+
+  // 8) Closed companion peer_fd aborts waiter via shm_rpc_peer_gone.
+  {
+    shm_rpc_init(rpc);
+    int sp[2] = {-1, -1};
+    check(socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, sp) == 0,
+          "socketpair for peer_fd test");
+    std::thread peer_closer([&] {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      close(sp[1]);
+    });
+    uint64_t out = 99;
+    const int64_t t0_us = now_us();
+    const bool ok = shm_rpc_wait_completions(rpc, 0, &out, [] { return false; }, sp[0]);
+    const int64_t elapsed_us = now_us() - t0_us;
+    peer_closer.join();
+    close(sp[0]);
+    check(!ok && out == 0 && rpc->comp_waiters.load() == 0 && elapsed_us < 200000,
+          "closed peer_fd aborts waiter via shm_rpc_peer_gone");
+  }
+
+  // 9) Multi-iteration concurrent Dekker stress test: zero missed wakes and low wake latency.
+  {
+    shm_rpc_init(rpc);
+    constexpr uint64_t kIters = 100;
+    uint64_t seen = 0;
+    int64_t max_post_us = 0;
+    bool stress_ok = true;
+    std::atomic<uint64_t> ready_iter{0};
+    std::atomic<int64_t> fired_us{0};
+    std::thread notifier([&] {
+      for (uint64_t i = 1; i <= kIters; ++i) {
+        while (ready_iter.load(std::memory_order_acquire) < i) shm_rpc_pause();
+        if ((i % 3) == 0) std::this_thread::sleep_for(std::chrono::microseconds(300));
+        else if ((i % 3) == 1) std::this_thread::sleep_for(std::chrono::microseconds(10));
+        fired_us.store(now_us(), std::memory_order_release);
+        shm_rpc_notify_completion(rpc, i);
+      }
+    });
+    for (uint64_t i = 1; i <= kIters; ++i) {
+      ready_iter.store(i, std::memory_order_release);
+      uint64_t out = 0;
+      const bool ok = shm_rpc_wait_completions(rpc, seen, &out, [] { return false; });
+      const int64_t post_us = now_us() - fired_us.load(std::memory_order_acquire);
+      if (post_us > max_post_us) max_post_us = post_us;
+      if (!ok || out != i || post_us >= 25000 || rpc->comp_waiters.load() != 0) {
+        stress_ok = false;
+        printf("  stress iter %llu failed: ok=%d out=%llu post_us=%lld waiters=%u\n",
+               static_cast<unsigned long long>(i), ok ? 1 : 0, static_cast<unsigned long long>(out),
+               static_cast<long long>(post_us), rpc->comp_waiters.load());
+        break;
+      }
+      seen = out;
+    }
+    notifier.join();
+    check(stress_ok && max_post_us < 25000,
+          "100-iteration Dekker stress test has zero missed wakes and < 25 ms wake latency");
   }
 
   munmap(mapped, sizeof(ShmRpc));

@@ -33,6 +33,17 @@ class GpuOneWayProtocolTest(unittest.TestCase):
         self.assertIn("shm_rpc_publish_completion(", text)
         self.assertIn("shm_rpc_wake_completion(", text)
         self.assertIn("shm_rpc_refs", text)
+        attach = re.search(
+            r"case gpulink::kAttachShmRpc:\s*case gpulink::kAttachShmRpcWatch:(.*?)goto serve_done;",
+            text,
+            re.S,
+        )
+        self.assertIsNotNone(attach)
+        self.assertIn("if (client->closed)", attach.group(1))
+        self.assertIn("client->shm_rpc_refs == 0", attach.group(1))
+        detach = re.search(r"void detach\(Client\* c\)(.*?)\n  // The context's close", text, re.S)
+        self.assertIsNotNone(detach)
+        self.assertIn("gpulink::shm_rpc_close(wake_rpc);", detach.group(1))
         shm_hdr = (ROOT / "kernel/gpu_shm_rpc.h").read_text(encoding="utf-8")
         self.assertIn("shm_rpc_publish_completion(", shm_hdr)
         self.assertIn("shm_rpc_wake_completion(", shm_hdr)

@@ -1038,15 +1038,23 @@ class Host {
           } else {
             gpulink::shm_rpc_init(rpc);
           }
-          bool attached_comp = false;
           {
-            std::lock_guard<std::mutex> hold(lock_);
-            if (peer) shm_rpcs_[peer->id] = {rpc, peer};
-            if (!client->shm_rpc) {
-              client->shm_rpc = rpc;
-              (void)gpulink::shm_rpc_publish_completion(rpc, client->wakes);
-              attached_comp = true;
+            std::unique_lock<std::mutex> hold(lock_);
+            if (client->shm_rpc && !client->closed) {
+              client->wakes_changed.wait(hold, [&] {
+                return client->closed || !client->shm_rpc || client->shm_rpc_refs == 0;
+              });
             }
+            if (client->closed) {
+              hold.unlock();
+              close(rpc_fd);
+              munmap(mapped, map_bytes);
+              rp.result = kIOReturnNotOpen;
+              break;
+            }
+            if (peer) shm_rpcs_[peer->id] = {rpc, peer};
+            client->shm_rpc = rpc;
+            (void)gpulink::shm_rpc_publish_completion(rpc, client->wakes);
           }
           if (watch) attach_pool_watch_rpc(*client, watch);
           rp.scalars_out = 1;
@@ -1060,8 +1068,8 @@ class Host {
           {
             std::unique_lock<std::mutex> hold(lock_);
             if (peer) shm_rpcs_.erase(peer->id);
-            if (attached_comp) {
-              if (client->shm_rpc == rpc) client->shm_rpc = nullptr;
+            if (client->shm_rpc == rpc) {
+              client->shm_rpc = nullptr;
               client->wakes_changed.notify_all();
               client->wakes_changed.wait(hold, [&] { return client->shm_rpc_refs == 0; });
             }
@@ -1838,11 +1846,8 @@ class Host {
       if (!c->closed) {
         c->closed = true;
         if (c->shm_rpc) {
-          c->shm_rpc->closed.store(1, std::memory_order_seq_cst);
-          if (gpulink::shm_rpc_publish_completion(c->shm_rpc, c->wakes)) {
-            wake_rpc = c->shm_rpc;
-            ++c->shm_rpc_refs;
-          }
+          wake_rpc = c->shm_rpc;
+          ++c->shm_rpc_refs;
         }
         queue_waiters_.cancel(c->id);
         closer = true;
@@ -1852,7 +1857,7 @@ class Host {
       }
     }
     if (wake_rpc) {
-      gpulink::shm_rpc_wake_completion(wake_rpc);
+      gpulink::shm_rpc_close(wake_rpc);
       std::lock_guard<std::mutex> hold(lock_);
       if (--c->shm_rpc_refs == 0) c->wakes_changed.notify_all();
     }
