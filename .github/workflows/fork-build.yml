@@ -223,15 +223,23 @@ jobs:
           set -o pipefail
           (
           set -e
-          scripts/test-host.sh
+          timeout --kill-after=5 180 sh -x scripts/test-host.sh
           chmod 755 build/host/homecorestest build/host/shmcompletiontest
-          ./build/host/homecorestest
-          ./build/host/shmcompletiontest
+          echo "=== homecorestest ==="
+          timeout --kill-after=5 30 ./build/host/homecorestest
+          echo "=== shmcompletiontest ==="
+          timeout --kill-after=5 30 ./build/host/shmcompletiontest
           ) 2>&1 | tee "$RUNNER_TEMP/host-arm64.log" || {
-            MSG=$(tail -n 25 "$RUNNER_TEMP/host-arm64.log" | sed 's/%/%25/g; s/\r//g')
+            MSG=$(tail -n 30 "$RUNNER_TEMP/host-arm64.log" | sed 's/%/%25/g; s/\r//g')
             echo "::error title=Host tests arm64::${MSG//$'\n'/%0A}"
             exit 1
           }
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: host-arm64-log
+          path: ${{ runner.temp }}/host-arm64.log
+          if-no-files-found: ignore
       - name: Probe ikernel on an empty root
         run: |
           chmod 755 build/android/ikernel
