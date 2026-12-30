@@ -35,9 +35,18 @@ jobs:
           python3 tests/android/test_translations.py
           python3 scripts/check-translations.py
       - name: Host Python tests
-        run: python3 -m unittest discover -s tests/host -p 'test_*.py'
+        run: |
+          set -o pipefail
+          if ! python3 -m unittest discover -s tests/host -p 'test_*.py' 2>&1 | tee "$RUNNER_TEMP/py.log"; then
+            MSG=$(tail -n 25 "$RUNNER_TEMP/py.log" | sed 's/%/%25/g; s/\r//g')
+            echo "::error title=Host Python tests::${MSG//$'\n'/%0A}"
+            exit 1
+          fi
       - name: Java unit tests
         run: |
+          set -o pipefail
+          (
+          set -e
           mkdir -p build/host/java-classes
           javac --release 8 -encoding UTF-8 -Xlint:all -Xlint:-options -d build/host/java-classes \
             app/src/dev/idroid/panel/PhoneDisplay.java tests/android/PhoneDisplayTest.java \
@@ -152,6 +161,11 @@ jobs:
           java -cp "$PRIV_CP" dev.idroid.panel.DaemonClientTest
           java -cp "$PRIV_CP" dev.idroid.panel.BootstrapAccountsTest
           java -cp "$PRIV_CP" dev.idroid.panel.HostPrivilegeTest
+          ) 2>&1 | tee "$RUNNER_TEMP/java.log" || {
+            MSG=$(tail -n 25 "$RUNNER_TEMP/java.log" | sed 's/%/%25/g; s/\r//g')
+            echo "::error title=Java unit tests::${MSG//$'\n'/%0A}"
+            exit 1
+          }
       - name: NDK
         run: |
           NDK="$ANDROID_HOME/ndk/$NDK_VERSION"
@@ -163,12 +177,20 @@ jobs:
         run: scripts/build.sh
       - name: Host tests
         run: |
+          set -o pipefail
+          (
+          set -e
           scripts/test-host.sh build
           CXX="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/clang++"
           "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -static \
             tests/host/homecorestest.cpp -o build/host/homecorestest
           "$CXX" --target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread -static \
             tests/host/shmcompletiontest.cpp -o build/host/shmcompletiontest
+          ) 2>&1 | tee "$RUNNER_TEMP/host-build.log" || {
+            MSG=$(tail -n 25 "$RUNNER_TEMP/host-build.log" | sed 's/%/%25/g; s/\r//g')
+            echo "::error title=Host tests build::${MSG//$'\n'/%0A}"
+            exit 1
+          }
       - uses: actions/upload-artifact@v7
         with:
           name: fork-ikernel
@@ -198,10 +220,18 @@ jobs:
           path: build/host
       - name: Host tests
         run: |
+          set -o pipefail
+          (
+          set -e
           scripts/test-host.sh
           chmod 755 build/host/homecorestest build/host/shmcompletiontest
           ./build/host/homecorestest
           ./build/host/shmcompletiontest
+          ) 2>&1 | tee "$RUNNER_TEMP/host-arm64.log" || {
+            MSG=$(tail -n 25 "$RUNNER_TEMP/host-arm64.log" | sed 's/%/%25/g; s/\r//g')
+            echo "::error title=Host tests arm64::${MSG//$'\n'/%0A}"
+            exit 1
+          }
       - name: Probe ikernel on an empty root
         run: |
           chmod 755 build/android/ikernel
@@ -376,8 +406,21 @@ jobs:
       - name: APK
         id: apk
         run: |
-          scripts/build-apk.sh | tee build/apk.log
-          if grep '^build-apk.sh: no' build/apk.log; then exit 1; fi
+          set -o pipefail
+          if ! git describe --tags --match 'v[0-9]*' >/dev/null 2>&1; then
+            export VERSION_NAME="0.14.0-perf-$(git rev-parse --short HEAD)"
+          fi
+          mkdir -p build
+          if ! scripts/build-apk.sh 2>&1 | tee build/apk.log; then
+            MSG=$(tail -n 20 build/apk.log | sed 's/%/%25/g; s/\r//g')
+            echo "::error title=APK build::${MSG//$'\n'/%0A}"
+            exit 1
+          fi
+          if grep '^build-apk.sh: no' build/apk.log; then
+            MSG=$(grep '^build-apk.sh: no' build/apk.log | sed 's/%/%25/g; s/\r//g')
+            echo "::error title=APK missing part::${MSG//$'\n'/%0A}"
+            exit 1
+          fi
           unzip -p build/apk/idroid.apk assets/airplay/H264H7.videoencoder |
             cmp - build/guest-airplay/H264H7.videoencoder
           for side in phone watch; do
