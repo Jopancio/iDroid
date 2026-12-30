@@ -122,12 +122,28 @@ uint64_t g_ram_size = 0;
 struct CallStats {};
 CallStats g_calls{};
 std::vector<int> g_idle, g_busy, g_connecting;
+struct SharedRpcSlot {
+  std::atomic<uint32_t> refs{1};
+  gpulink::ShmRpc* rpc = nullptr;
+  size_t bytes = 0;
+  int fd = -1;
+  void retain() { refs.fetch_add(1, std::memory_order_relaxed); }
+  void release() {
+    if (refs.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+      if (rpc) munmap(rpc, bytes);
+      if (fd >= 0) ::close(fd);
+      delete this;
+    }
+  }
+};
 int g_ordered_fd = -1;
 gpulink::ShmRpc* g_ordered_rpc = nullptr;
+SharedRpcSlot* g_ordered_rpc_slot = nullptr;
 bool g_ordered_busy = false;
 bool g_one_way = false;
 bool g_shm_rpc_supported = false;
 bool g_shm_rpc_watch_supported = false;
+bool g_shm_completions_supported = false;
 std::atomic<bool> g_ordered_dirty{false};
 uint64_t g_context = 0;
 std::vector<uint64_t> g_queues;
@@ -201,21 +217,22 @@ int main() {
   uint32_t out_gen = 0;
   uint64_t out_owner = 0;
   idroid::gpulink::ShmRpc* out_rpc = nullptr;
+  SharedRpcSlot* out_slot = nullptr;
   uint32_t stale_gen = 6;
   uint64_t stale_owner = 99;
-  assert(take_ordered(&out_gen, &out_owner, &out_rpc, true, &stale_gen, &stale_owner) == -3);
+  assert(take_ordered(&out_gen, &out_owner, &out_rpc, &out_slot, true, &stale_gen, &stale_owner) == -3);
   assert(take_connection(&out_gen, &out_owner, false, &stale_gen, &stale_owner) == -3);
   // Same generation but reopened client id must also be rejected.
   uint32_t cur_gen = 7;
   uint64_t wrong_owner = 100;
-  assert(take_ordered(&out_gen, &out_owner, &out_rpc, true, &cur_gen, &wrong_owner) == -3);
+  assert(take_ordered(&out_gen, &out_owner, &out_rpc, &out_slot, true, &cur_gen, &wrong_owner) == -3);
   assert(take_connection(&out_gen, &out_owner, false, &cur_gen, &wrong_owner) == -3);
   assert(g_dial_calls == 0);
 
   // Matching generation and owner succeeds without dialing.
   uint64_t cur_owner = 101;
-  int got_ord = take_ordered(&out_gen, &out_owner, &out_rpc, true, &cur_gen, &cur_owner);
-  assert(got_ord == pipe_a[0] && out_gen == 7 && out_owner == 101);
+  int got_ord = take_ordered(&out_gen, &out_owner, &out_rpc, &out_slot, true, &cur_gen, &cur_owner);
+  assert(got_ord == pipe_a[0] && out_gen == 7 && out_owner == 101 && out_slot == nullptr);
   g_ordered_busy = false;
   int got_conn = take_connection(&out_gen, &out_owner, false, &cur_gen, &cur_owner);
   assert(got_conn == pipe_b[0] && out_gen == 7 && out_owner == 101);
