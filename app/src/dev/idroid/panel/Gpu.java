@@ -774,6 +774,41 @@ final class Gpu {
         return p.waitFor(3, java.util.concurrent.TimeUnit.SECONDS);
     }
 
+    /**
+     * Whether {@code cmd} should connect directly to this app process over the parent display
+     * socket: true when {@code --display} names a package-local {@code .../libidroidrelay.so} path
+     * (matching {@code display_socket::direct_parent}) and no {@code --env} entry explicitly sets
+     * {@code IDROID_DISPLAY_DIRECT=}.
+     */
+    static boolean shouldUseDirectDisplay(List<String> cmd) {
+        if (cmd == null || cmd.size() < 2) return false;
+        boolean directRelay = false;
+        for (int i = 1; i < cmd.size(); i++) {
+            String arg = cmd.get(i);
+            if ("--display".equals(arg)) {
+                if (i + 1 >= cmd.size()) return false;
+                String relay = cmd.get(++i);
+                directRelay = relay != null && relay.startsWith("/") && relay.endsWith("/libidroidrelay.so");
+                if (directRelay) {
+                    for (int j = 0; j < relay.length(); j++) {
+                        if (Character.isWhitespace(relay.charAt(j))) {
+                            directRelay = false;
+                            break;
+                        }
+                    }
+                }
+            } else if ("--env".equals(arg)) {
+                if (i + 1 >= cmd.size()) break;
+                String env = cmd.get(++i);
+                if (env != null && env.startsWith("IDROID_DISPLAY_DIRECT=")) return false;
+            } else if ("--mode".equals(arg) || "--surface-ram".equals(arg)
+                    || "--driver".equals(arg) || "--present-wait-ms".equals(arg)) {
+                if (i + 1 < cmd.size()) i++;
+            }
+        }
+        return directRelay;
+    }
+
     /** The host started in `dir`, its output added to `log`, its caches (compiled pipelines) under HOME. */
     private static Process launch(List<String> cmd, File dir, File log, boolean small) throws IOException {
         File mesaCache = new File(dir, ".cache/mesa");
@@ -783,6 +818,7 @@ final class Gpu {
                 .redirectErrorStream(true)
                 .redirectOutput(ProcessBuilder.Redirect.appendTo(log));
         if (WatchActivity.companion) b.environment().put("IDROID_COMPANION_DISPLAY", "1");
+        if (shouldUseDirectDisplay(cmd)) b.environment().put("IDROID_DISPLAY_DIRECT", "1");
         b.environment().put("HOME", dir.getPath());
         b.environment().put("XDG_CACHE_HOME", new File(dir, ".cache").getPath());
         b.environment().put("MESA_SHADER_CACHE_DIR", mesaCache.getPath());

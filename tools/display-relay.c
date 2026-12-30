@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -98,6 +99,8 @@ int main(int argc, char** argv) {
     return 2;
   }
   int host = (int)parsed_fd;
+  // Best-effort render priority matching gpu-host's frame thread; ignore EPERM/EACCES.
+  (void)setpriority(PRIO_PROCESS, 0, -8);
   struct sockaddr_un sa = {0};
   sa.sun_family = AF_UNIX;
   const char* name = getenv(IDROID_COMPANION_DISPLAY_ENV) ? IDROID_COMPANION_DISPLAY_NAME : IDROID_DISPLAY_LINK_NAME;
