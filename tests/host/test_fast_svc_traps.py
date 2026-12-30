@@ -94,10 +94,14 @@ class TestFastSvcTraps(unittest.TestCase):
         self.assertRegex(getpid_blk, r"\bldrsw\s+x(?:0|15),\s*\[x15,\s*:lo12:g_fast_guest_pid\]")
         self.assertRegex(getpid_blk, r"\bcbz\s+w(?:0|15),\s*\.Lfast_svc_slow\b")
         self.assertRegex(getpid_blk, r"\btbnz\s+w(?:0|15),\s*#31,\s*\.Lfast_svc_slow\b")
-        # Clear carry bit 29 (C) in NZCV on BSD success.
+        # Sys::ok(pid) in kernel/trap.cpp sets x0 = pid and x1 = 0.
+        self.assertRegex(getpid_blk, r"\bmov\s+x1,\s*xzr\b")
+        # Clear carry bit 29 (C) in NZCV on BSD success using valid immediate AND (not BIC #imm).
         self.assertRegex(getpid_blk, r"\bmrs\s+x15,\s*nzcv\b")
-        self.assertRegex(getpid_blk, r"\bbic\s+x15,\s*x15,\s*#\(1\s*<<\s*29\)")
+        self.assertRegex(getpid_blk, r"\band\s+x15,\s*x15,\s*#~\(1\s*<<\s*29\)")
         self.assertRegex(getpid_blk, r"\bmsr\s+nzcv,\s*x15\b")
+        # AArch64 has no immediate form of general-purpose BIC.
+        self.assertNotRegex(self.entry, r"\bbic\s+[xw]\d+,\s*[xw]\d+,\s*#")
         # Guest x0 must not be clobbered before the <= 0 bailout.
         if re.search(r"\bldrsw\s+x0,", getpid_blk):
             self.fail("getpid must check g_fast_guest_pid <= 0 before overwriting guest x0")

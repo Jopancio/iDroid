@@ -223,8 +223,9 @@ idroid_fast_svc_entry:
     cbz  w15, .Lfast_svc_slow
     tbnz w15, #31, .Lfast_svc_slow
     mov  x0, x15
+    mov  x1, xzr                        // Sys::ok(pid) clears x1 (trap.cpp)
     mrs  x15, nzcv
-    bic  x15, x15, #(1 << 29)           // clear carry flag on BSD success
+    and  x15, x15, #~(1 << 29)          // clear carry flag on BSD success
     msr  nzcv, x15
 
 .Lfast_svc_ret:
