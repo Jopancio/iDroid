@@ -60,8 +60,22 @@ final class BootStats {
         return "--no-qos-nice".equals(arg) || "--packages".equals(arg)
                 || "--tweaks".equals(arg) || decoderFlag(arg) || "--no-video-decoder".equals(arg)
                 || "--pacga-trap".equals(arg)
-                || "--home-cores".equals(arg) || "--adaptive-phase".equals(arg)
+                || "--home-cores".equals(arg) || "--no-home-cores".equals(arg)
+                || "--adaptive-phase".equals(arg) || "--no-adaptive-phase".equals(arg)
                 || "--no-frame-pace".equals(arg) ? 1 : 2;
+    }
+
+    static boolean hasOption(java.util.List<String> args, String... flags) {
+        if (args == null) return false;
+        for (int i = 0; i < args.size(); ) {
+            String option = args.get(i);
+            if (option == null || !option.startsWith("-") || "--".equals(option)) break;
+            for (String flag : flags) {
+                if (flag.equals(option)) return true;
+            }
+            i += optionWidth(option);
+        }
+        return false;
     }
 
     enum CarPlayMode { OFF, BLUETOOTH, DISPLAY }

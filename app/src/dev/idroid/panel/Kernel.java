@@ -390,6 +390,13 @@ final class Kernel {
             cmd.add("--serial");
             cmd.add(customSerial);
         }
+        if (!safe && !cpuDisplay && device.ios() && program.isEmpty()
+                && !BootStats.hasOption(extra, "--home-cores", "--no-home-cores"))
+            cmd.add("--home-cores");
+        if (!safe && !cpuDisplay && Build.VERSION.SDK_INT >= 33 && program.isEmpty()
+                && !BootStats.hasOption(extra, "--adaptive-phase", "--no-adaptive-phase",
+                        "--no-frame-pace", "--glass-lead"))
+            cmd.add("--adaptive-phase");
         String repairKey = IconCache.REBUILD + device.model;
         boolean repair = IconCache.eligible(device.ios(), program, gpu, extra)
                 && panelPrefs.getBoolean(repairKey, false);

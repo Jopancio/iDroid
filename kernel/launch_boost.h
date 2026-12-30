@@ -27,7 +27,7 @@
 
 namespace idroid::launch_boost {
 
-constexpr int64_t kLimitMs = 1500;
+constexpr int64_t kLimitMs = 5000;
 constexpr int64_t kLimitNs = kLimitMs * 1000000LL;
 
 struct Seams {
@@ -78,47 +78,11 @@ inline bool sys_read_online(cpu_set_t* mask) {
 }
 
 inline long sys_read_cpu_scaling_max_khz(int cpu) {
-  char path[96];
-  snprintf(path, sizeof path, "/sys/devices/system/cpu/cpu%d/cpufreq/scaling_max_freq", cpu);
-  const int fd = open(path, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return 0;
-  char buf[32];
-  size_t len = 0;
-  while (len < sizeof buf - 1) {
-    const ssize_t n = read(fd, buf + len, sizeof buf - 1 - len);
-    if (n > 0) {
-      len += static_cast<size_t>(n);
-    } else if (n == 0) {
-      break;
-    } else if (errno != EINTR) {
-      close(fd);
-      return 0;
-    }
-  }
-  close(fd);
-  if (len == 0) return 0;
-  buf[len] = '\0';
-  char* end = nullptr;
-  const long khz = strtol(buf, &end, 10);
-  return (end != buf && khz > 0) ? khz : 0;
+  return home_cores::sys_read_cpu_scaling_max_khz(cpu);
 }
 
-// Guard against vendor thermal/power caps that throttle the prime/P cluster at or below the
-// remaining allowed cores (e.g., 2668 MHz on prime vs 2745 MHz on performance cores): when both
-// sets report live scaling_max_freq and `fast` is not faster than `other`, keep the full mask
-// instead of pinning cold-launch work onto fewer, slower cores. Unreadable sysfs stays permissive.
 inline bool sys_p_faster_now(const cpu_set_t& fast, const cpu_set_t& other) {
-  long fast_max = 0, other_max = 0;
-  for (int c = 0; c < CPU_SETSIZE; ++c) {
-    const bool in_fast = CPU_ISSET(c, &fast);
-    const bool in_other = CPU_ISSET(c, &other);
-    if (!in_fast && !in_other) continue;
-    const long khz = sys_read_cpu_scaling_max_khz(c);
-    if (khz <= 0) continue;
-    if (in_fast && khz > fast_max) fast_max = khz;
-    if (in_other && khz > other_max) other_max = khz;
-  }
-  return !(fast_max > 0 && other_max > 0 && fast_max <= other_max);
+  return home_cores::sys_p_faster_now(fast, other);
 }
 
 inline Seams& seams() {
