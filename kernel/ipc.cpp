@@ -1700,6 +1700,8 @@ struct StagedMsg {
   uint32_t ndesc_staged = 0;
   uint32_t mem_err_idx = UINT32_MAX;
   uint64_t mem_err = MACH_MSG_SUCCESS;
+  uint64_t scan_err = MACH_MSG_SUCCESS;
+  uint64_t body_err = MACH_MSG_SUCCESS;
   std::vector<std::vector<uint32_t>> ool_port_names;
   DeallocList deallocs;
 
@@ -1716,6 +1718,8 @@ struct StagedMsg {
 };
 
 // Phase 1 of task copyin (runs strictly OUTSIDE ipc::g->lock).
+// Validation errors (scan_err, mem_err, body_err) are deferred so commit_staged_msg preserves
+// exact XNU error ordering: voucher -> local -> scan -> descriptors (0..count-1) -> body.
 uint64_t stage_task_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t id,
                         int32_t sender_pid, int32_t sender_asid, int32_t sender_auid,
                         StagedMsg* out) {
@@ -1725,16 +1729,33 @@ uint64_t stage_task_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32
   out->ndesc_staged = 0;
   out->mem_err_idx = UINT32_MAX;
   out->mem_err = MACH_MSG_SUCCESS;
-  if (size < 24) return MACH_SEND_MSG_TOO_SMALL;
+  out->scan_err = MACH_MSG_SUCCESS;
+  out->body_err = MACH_MSG_SUCCESS;
+  if (size < 24) {
+    out->scan_err = MACH_SEND_MSG_TOO_SMALL;
+    return MACH_MSG_SUCCESS;
+  }
   const uint64_t base_addr = reinterpret_cast<uint64_t>(buf);
-  if (!vm::range_in_guest(base_addr, size)) return MACH_SEND_INVALID_DATA;
+  if (!vm::range_in_guest(base_addr, size)) {
+    out->scan_err = MACH_SEND_INVALID_DATA;
+    return MACH_MSG_SUCCESS;
+  }
 
   uint32_t body_off = 24;
   if (bits & 0x80000000u) {
-    if (size < 28) return MACH_SEND_MSG_TOO_SMALL;
+    if (size < 28) {
+      out->scan_err = MACH_SEND_MSG_TOO_SMALL;
+      return MACH_MSG_SUCCESS;
+    }
     uint32_t count = 0;
-    if (!trap::copy_in(&count, base_addr + 24, 4)) return MACH_SEND_INVALID_DATA;
-    if (count > (size - 28) / 12) return MACH_SEND_MSG_TOO_SMALL;
+    if (!trap::copy_in(&count, base_addr + 24, 4)) {
+      out->scan_err = MACH_SEND_INVALID_DATA;
+      return MACH_MSG_SUCCESS;
+    }
+    if (count > (size - 28) / 12) {
+      out->scan_err = MACH_SEND_MSG_TOO_SMALL;
+      return MACH_MSG_SUCCESS;
+    }
     const uint64_t avail = size - 28;
     const uint64_t want = uint64_t{count} * 16;
     const uint64_t desc_bytes = want < avail ? want : avail;
@@ -1748,16 +1769,21 @@ uint64_t stage_task_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32
     memset(snap, 0, 24);
     memcpy(snap + 24, &count, 4);
     if (desc_bytes && !trap::copy_in(snap + 28, base_addr + 28, desc_bytes)) {
-      return MACH_SEND_INVALID_DATA;
+      out->scan_err = MACH_SEND_INVALID_DATA;
+      return MACH_MSG_SUCCESS;
     }
     const uint8_t* after = nullptr;
     if (uint64_t err = scan_msg_descriptors(snap, static_cast<uint32_t>(28 + desc_bytes), bits,
                                             &out->ndesc_scanned, out->small_descs,
                                             &out->extra_descs, &after)) {
-      return err;
+      out->scan_err = err;
+      return MACH_MSG_SUCCESS;
     }
     body_off = static_cast<uint32_t>(after - snap);
-    if (body_off > size) return MACH_SEND_INVALID_DATA;
+    if (body_off > size) {
+      out->scan_err = MACH_SEND_INVALID_DATA;
+      return MACH_MSG_SUCCESS;
+    }
   }
 
   Msg* m = shm::make<Msg>();
@@ -1777,7 +1803,7 @@ uint64_t stage_task_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32
   if (body_len) {
     m->init_body(body_len);
     if (!trap::copy_in(m->body, base_addr + body_off, body_len)) {
-      return MACH_SEND_INVALID_DATA;
+      out->body_err = MACH_SEND_INVALID_DATA;
     }
   }
 
@@ -1856,8 +1882,40 @@ uint64_t stage_task_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32
 // No guest memory reads, no arena allocations, no audit session lock, and no arena frees.
 uint64_t commit_staged_msg(StagedMsg& staged, uint32_t bits, uint32_t local, uint32_t voucher,
                            Msg** out) {
+  uint32_t voucher_port = 0;
+  uint32_t reply_port = 0, reply_gen = 0;
+  uint8_t reply_right = R_NONE;
+  auto fail_hdr = [&](uint64_t err) -> uint64_t {
+    if (reply_port) release_right(reply_port, reply_gen, reply_right);
+    if (voucher_port) drop_send(voucher_port);
+    staged.deallocs.clear();
+    return err;
+  };
+  const uint32_t vdisp = (bits >> 16) & 0x1F;
+  if (vdisp) {
+    if (uint64_t verr = validate_voucher(bits, voucher)) return fail_hdr(verr);
+    if (voucher) {
+      uint32_t vgen = 0;
+      uint8_t vr = R_NONE;
+      if (!copyin(voucher, vdisp, &voucher_port, &vgen, &vr))
+        return fail_hdr(MACH_SEND_INVALID_VOUCHER);
+    }
+  }
+  const uint32_t local_disp = (bits >> 8) & 0x1F;
+  if (local && !copyin(local, local_disp, &reply_port, &reply_gen, &reply_right)) {
+    return fail_hdr(MACH_SEND_INVALID_RIGHT);
+  }
+  if (local && reply_right == R_NONE) reply_right = result_type(local_disp);
+  if (staged.scan_err) return fail_hdr(staged.scan_err);
+
   Msg* m = staged.msg;
+  if (!m) return fail_hdr(MACH_SEND_INVALID_DATA);
   m->sender_pid = g->tasks[g_task].pid;
+  m->voucher_port = voucher_port;
+  m->reply.port = reply_port;
+  m->reply.gen = reply_gen;
+  m->reply_right = reply_right;
+
   auto fail = [&](uint32_t done_descs, uint32_t cur_ool_k, bool has_cur_ool,
                   uint64_t err) -> uint64_t {
     if (has_cur_ool) {
@@ -1893,25 +1951,11 @@ uint64_t commit_staged_msg(StagedMsg& staged, uint32_t bits, uint32_t local, uin
     staged.deallocs.clear();
     return err;
   };
-  const uint32_t vdisp = (bits >> 16) & 0x1F;
-  if (vdisp) {
-    if (uint64_t verr = validate_voucher(bits, voucher)) return fail(0, 0, false, verr);
-    if (voucher) {
-      uint32_t vgen = 0;
-      uint8_t vr = R_NONE;
-      if (!copyin(voucher, vdisp, &m->voucher_port, &vgen, &vr))
-        return fail(0, 0, false, MACH_SEND_INVALID_VOUCHER);
-    }
-  }
-  const uint32_t local_disp = (bits >> 8) & 0x1F;
-  if (local && !copyin(local, local_disp, &m->reply.port, &m->reply.gen, &m->reply_right)) {
-    return fail(0, 0, false, MACH_SEND_INVALID_RIGHT);
-  }
-  if (local && m->reply_right == R_NONE) m->reply_right = result_type(local_disp);
+  uint32_t desc_count = 0;
   if (bits & 0x80000000u) {
-    const uint32_t count = staged.ndesc_scanned;
+    desc_count = staged.ndesc_scanned;
     size_t ool_port_idx = 0;
-    for (uint32_t i = 0; i < count; ++i) {
+    for (uint32_t i = 0; i < desc_count; ++i) {
       if (i == staged.mem_err_idx) return fail(i, 0, false, staged.mem_err);
       Desc& d = m->descs[i];
       const uint8_t* raw = i < 4 ? staged.small_descs[i].bytes : staged.extra_descs[i - 4].bytes;
@@ -1953,6 +1997,7 @@ uint64_t commit_staged_msg(StagedMsg& staged, uint32_t bits, uint32_t local, uin
       m->ndesc = i + 1;
     }
   }
+  if (staged.body_err) return fail(desc_count, 0, false, staged.body_err);
   *out = m;
   staged.msg = nullptr;
   return MACH_MSG_SUCCESS;
@@ -5284,57 +5329,65 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     uint64_t send_err = MACH_MSG_SUCCESS;
     uint32_t waited_port = 0, waited_gen = 0;
     const bool use_staged = (a.bits & 0x80000000u) != 0 || a.send_size > 24 + sizeof(Msg::small_body);
-    const int32_t pre_asid = proc::asid();
-    const int32_t pre_auid = trap::audit_auid_of(pre_asid);
-    const int32_t pre_pid = proc::self_pid();
+    int32_t pre_asid = 0;
+    int32_t pre_auid = 0;
+    int32_t pre_pid = -1;
     uint8_t fast_body[sizeof(Msg::small_body)];
     bool fast_body_ok = false;
-    if (!use_staged) {
-      const uint32_t body_len = a.send_size - 24;
-      fast_body_ok = body_len == 0 ? true : trap::copy_in(fast_body, a.buf + 24, body_len);
-    }
     // Declared strictly outside any IpcHold scope so ~StagedMsg() always frees arena buffers
     // after ipc::g->lock has been released.
     StagedMsg staged;
-    if (use_staged) {
-      bool need_stage = false;
-      {
-        IpcHold h;
-        if (uint64_t verr = validate_voucher(a.bits, a.voucher)) {
-          return verr;
+    if (thread_ending()) return MACH_SEND_INTERRUPTED;
+    {
+      // Quick pre-check: handle kobject calls (MIG/IOKit) and invalid/dead destinations on a
+      // single lock acquisition without taking audit_table()->lock or copying payload bytes.
+      IpcHold h;
+      if (uint64_t verr = validate_voucher(a.bits, a.voucher)) {
+        return verr;
+      }
+      Entry* re = entry(a.remote);
+      const bool live_entry =
+          re && !re->dead_urefs && re->port != kDead && port_alive(re->port, re->port_gen);
+      if (live_entry && g->ports[re->port].kind == Kind::kKobj) {
+        kind = g->ports[re->port].kobj;
+        kdata = g->ports[re->port].kobj_data;
+        if (kind == mig::Kobj::kTask || kind == mig::Kobj::kTaskName) {
+          int slot = static_cast<int>(kdata);
+          if (slot >= 0 && slot < kMaxTasks && g->tasks[slot].used) kpid = g->tasks[slot].pid;
         }
-        Entry* re = entry(a.remote);
-        if (re && !re->dead_urefs && re->port != kDead && port_alive(re->port, re->port_gen) &&
-            g->ports[re->port].kind == Kind::kKobj) {
-          kind = g->ports[re->port].kobj;
-          kdata = g->ports[re->port].kobj_data;
-          if (kind == mig::Kobj::kTask || kind == mig::Kobj::kTaskName) {
-            int slot = static_cast<int>(kdata);
-            if (slot >= 0 && slot < kMaxTasks && g->tasks[slot].used) kpid = g->tasks[slot].pid;
+      } else {
+        const bool has_remote_right =
+            live_entry && ((remote_disp == 17 && re->send_urefs > 0) ||
+                           (remote_disp == 18 && re->sonce > 0) ||
+                           (remote_disp == 19 && re->send_urefs > 0) ||
+                           ((remote_disp == 20 || remote_disp == 21) && re->recv));
+        if (!has_remote_right) {
+          const char* reason =
+              !re ? "no such name" : re->dead_urefs ? "dead name" : "no send right";
+          const uint32_t was_port = re ? re->was_port : 0;
+          if (!live_entry) {
+            // Match copyin_in dead-name / dead-port reference consumption (MOVE_SEND /
+            // MOVE_SEND_ONCE decrement dead_urefs or dead-port send_urefs/sonce).
+            uint32_t dest_id = 0, dest_gen = 0;
+            uint8_t right = R_NONE;
+            (void)copyin(a.remote, remote_disp, &dest_id, &dest_gen, &right);
           }
-        } else {
-          const bool has_remote_right =
-              re && !re->dead_urefs && re->port != kDead && port_alive(re->port, re->port_gen) &&
-              ((remote_disp == 17 && re->send_urefs > 0) ||
-               (remote_disp == 18 && re->sonce > 0) ||
-               (remote_disp == 19 && re->send_urefs > 0) ||
-               ((remote_disp == 20 || remote_disp == 21) && re->recv));
-          if (!has_remote_right) {
-            ILOG(kMissing, "ikernel: pid %d send id %#x to %#x: invalid dest (%s, was port %u)",
-                 g->tasks[g_task].pid, a.id, a.remote,
-                 !re ? "no such name" : re->dead_urefs ? "dead name" : "no send right",
-                 re ? re->was_port : 0);
-            return MACH_SEND_INVALID_DEST;
-          }
-          need_stage = true;
+          ILOG(kMissing, "ikernel: pid %d send id %#x to %#x: invalid dest (%s, was port %u)",
+               g->tasks[g_task].pid, a.id, a.remote, reason, was_port);
+          return MACH_SEND_INVALID_DEST;
         }
       }
-      if (need_stage) {
-        if (uint64_t stage_err =
-                stage_task_msg(buf, a.send_size, a.bits, a.id, pre_pid, pre_asid, pre_auid,
-                               &staged)) {
-          return stage_err;
-        }
+    }
+    if (kind == mig::Kobj::kNone) {
+      pre_asid = proc::asid();
+      pre_auid = trap::audit_auid_of(pre_asid);
+      pre_pid = proc::self_pid();
+      if (use_staged) {
+        (void)stage_task_msg(buf, a.send_size, a.bits, a.id, pre_pid, pre_asid, pre_auid,
+                             &staged);
+      } else {
+        const uint32_t body_len = a.send_size - 24;
+        fast_body_ok = body_len == 0 ? true : trap::copy_in(fast_body, a.buf + 24, body_len);
       }
     }
     while (kind == mig::Kobj::kNone) {
@@ -5379,6 +5432,9 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
               port_alive(re->port, re->port_gen);
           if (send_right_disp && caller_has_right && g->ports[re->port].kind == Kind::kNormal &&
               g->ports[re->port].count >= g->ports[re->port].qlimit) {
+            if (use_staged && (a.bits & 0x80000000u) && staged.scan_err) {
+              return staged.scan_err;
+            }
             if (send_nonblock || (has_send_timeout && a.timeout_ms > 0 && remaining_ns(send_deadline) <= 0)) {
               if (send_notify) arm_send_possible_on_timeout(g_task, re, g->ports[re->port], a.remote);
               return MACH_SEND_TIMED_OUT;
